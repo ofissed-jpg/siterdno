@@ -1,0 +1,80 @@
+name: Build Driver
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install WDK NuGet
+        shell: pwsh
+        run: |
+          nuget install Microsoft.Windows.WDK.x64 -Version 10.0.26100.6584 -OutputDirectory "$env:RUNNER_TEMP\wdk" -NonInteractive
+
+      - name: Build driver.sys
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $wdkRoot = "$env:RUNNER_TEMP\wdk"
+
+          $ntifs = Get-ChildItem $wdkRoot -Filter 'ntifs.h' -Recurse | Select-Object -First 1
+          if (-not $ntifs) { throw 'ntifs.h not found in WDK package' }
+          $incKm = $ntifs.DirectoryName
+
+          $incCrt = Join-Path $incKm 'crt'
+          if (-not (Test-Path $incCrt)) {
+            $crtHdr = Get-ChildItem $wdkRoot -Filter 'crtdefs.h' -Recurse | Select-Object -First 1
+            if ($crtHdr) { $incCrt = $crtHdr.DirectoryName }
+          }
+
+          $sharedHdr = Get-ChildItem $wdkRoot -Filter 'ntdef.h' -Recurse | Where-Object { $_.Directory.Name -eq 'shared' } | Select-Object -First 1
+          if (-not $sharedHdr) {
+            $sharedHdr = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Include" -Filter 'ntdef.h' -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.Directory.Name -eq 'shared' } | Sort-Object FullName -Descending | Select-Object -First 1
+          }
+          if (-not $sharedHdr) { throw 'shared/ntdef.h not found in WDK/SDK packages' }
+          $incShared = $sharedHdr.DirectoryName
+
+          $ntosLib = Get-ChildItem $wdkRoot -Filter 'ntoskrnl.lib' -Recurse | Where-Object { $_.FullName -match '\\km\\x64\\' } | Select-Object -First 1
+          if (-not $ntosLib) { throw 'km/x64/ntoskrnl.lib not found in WDK package' }
+          $libKm = $ntosLib.DirectoryName
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw 'Visual Studio MSVC toolset not found' }
+
+          $cl = Get-ChildItem (Join-Path $vsPath 'VC\Tools\MSVC') -Filter 'cl.exe' -Recurse |
+            Where-Object { $_.FullName -match '\\Hostx64\\x64\\cl\.exe$' } |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          $link = Join-Path $cl.DirectoryName 'link.exe'
+          if (-not (Test-Path $incCrt)) {
+            $incCrt = Join-Path (Split-Path (Split-Path (Split-Path $cl.DirectoryName))) 'include'
+          }
+
+          New-Item -ItemType Directory -Force -Path 'out' | Out-Null
+
+          & $cl.FullName /c /nologo /W3 /O2 /D_WIN64 /D_AMD64_ /DAMD64 /DNDEBUG /MT /GS- /Zc:wchar_t /Zc:forScope /GR- `
+            "/I$incKm" "/I$incShared" "/I$incCrt" /kernel `
+            /Fo"out\sc_drv.obj" sc_drv.c
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & $link /OUT:"out\driver.sys" /NOLOGO /NODEFAULTLIB `
+            "/LIBPATH:$libKm" `
+            ntoskrnl.lib hal.lib wdmsec.lib `
+            /SUBSYSTEM:NATIVE /DRIVER /ENTRY:DriverEntry /MACHINE:X64 /KERNEL `
+            "out\sc_drv.obj"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Copy-Item 'out\driver.sys' 'driver.sys' -Force
+          Get-Item 'driver.sys' | Select-Object Name,Length
+
+      - name: Upload driver.sys
+        uses: actions/upload-artifact@v4
+        with:
+          name: driver-sys
+          path: driver.sys
+          if-no-files-found: error
