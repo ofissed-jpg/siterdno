@@ -70,11 +70,31 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           Copy-Item 'out\driver.sys' 'driver.sys' -Force
-          Get-Item 'driver.sys' | Select-Object Name,Length
+
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=NaCoreFilter Test' `
+            -KeyExportPolicy Exportable -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddYears(5)
+          Export-Certificate -Cert $cert -FilePath 'NaCoreTestCert.cer' -Force | Out-Null
+
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter 'signtool.exe' -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) {
+            $signtool = Get-ChildItem $wdkRoot -Filter 'signtool.exe' -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+              Select-Object -First 1
+          }
+          if (-not $signtool) { throw 'signtool.exe not found' }
+
+          & $signtool.FullName sign /v /fd SHA256 /sha1 $cert.Thumbprint /s My 'driver.sys'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Get-Item 'driver.sys','NaCoreTestCert.cer' | Select-Object Name,Length
 
       - name: Upload driver.sys
         uses: actions/upload-artifact@v4
         with:
           name: driver-sys
-          path: driver.sys
+          path: |
+            driver.sys
+            NaCoreTestCert.cer
           if-no-files-found: error
